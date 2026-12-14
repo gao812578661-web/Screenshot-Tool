@@ -1,15 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices.WindowsRuntime;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Windows.Graphics.Imaging;
-using Windows.Media.Ocr;
-using Windows.Storage.Streams;
 
 namespace RefScrn.Services
 {
@@ -25,150 +22,199 @@ namespace RefScrn.Services
     public class TranslatedLine
     {
         public string Text { get; set; }
-        public Windows.Foundation.Rect BoundingRect { get; set; }
+        public System.Windows.Rect BoundingRect { get; set; }
         public string BackgroundColor { get; set; } = "#FFFFFF";
         public string TextColor { get; set; } = "#000000";
     }
 
     public class TranslationService
     {
-        private List<OcrEngine> _ocrEngines = new List<OcrEngine>();
+        private readonly OcrService _ocrService = new OcrService();
 
-        public TranslationService()
+        private static readonly HttpClient _http = CreateHttpClient();
+
+        private static HttpClient CreateHttpClient()
         {
-            var zhLang = new Windows.Globalization.Language("zh-Hans-CN");
-            if (OcrEngine.IsLanguageSupported(zhLang))
-            {
-                var engine = OcrEngine.TryCreateFromLanguage(zhLang);
-                if (engine != null) _ocrEngines.Add(engine);
-            }
-
-            var enLang = new Windows.Globalization.Language("en-US");
-            if (OcrEngine.IsLanguageSupported(enLang))
-            {
-                var engine = OcrEngine.TryCreateFromLanguage(enLang);
-                if (engine != null) _ocrEngines.Add(engine);
-            }
-
-            if (_ocrEngines.Count == 0)
-            {
-                var engine = OcrEngine.TryCreateFromUserProfileLanguages();
-                if (engine != null) _ocrEngines.Add(engine);
-            }
+            var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) RefScrn/1.1");
+            return client;
         }
 
         public async Task<TranslationResult> AnalyzeAndTranslateAsync(BitmapSource bitmapSource)
         {
             try
             {
-                // ªÒ»°œÒÀÿ ˝æ›”√”⁄—’…´ ∂±
-                byte[] pixels = GetPixels(bitmapSource);
+                byte[] pixels = GetBgra32Pixels(bitmapSource);
 
-                using (SoftwareBitmap softwareBitmap = await ConvertToSoftwareBitmap(bitmapSource))
+                var ocrResult = await _ocrService.RecognizeTextAsync(bitmapSource);
+                if (!ocrResult.Success || ocrResult.Lines.Count == 0)
                 {
-                    OcrResult finalOcrResult = null;
-
-                    foreach (var engine in _ocrEngines)
-                    {
-                        var ocrResult = await engine.RecognizeAsync(softwareBitmap);
-                        if (ocrResult != null && ocrResult.Lines.Count > 0)
-                        {
-                            finalOcrResult = ocrResult;
-                            break; 
-                        }
-                    }
-                    
-                    if (finalOcrResult == null)
-                    {
-                        return new TranslationResult { Success = false, ErrorMessage = "Œ¥ºÏ≤‚µΩŒƒ±æ" };
-                    }
-
-                    var linesInfo = new List<TranslatedLine>();
-                    var textBuilder = new System.Text.StringBuilder();
-
-                    foreach (var line in finalOcrResult.Lines)
-                    {
-                        string lineText = "";
-                        foreach (var word in line.Words)
-                        {
-                            lineText += word.Text + " ";
-                        }
-                        string cleanLine = lineText.Trim();
-                        textBuilder.AppendLine(cleanLine);
-
-                        double minX = line.Words.Min(w => w.BoundingRect.X);
-                        double minY = line.Words.Min(w => w.BoundingRect.Y);
-                        double maxX = line.Words.Max(w => w.BoundingRect.X + w.BoundingRect.Width);
-                        double maxY = line.Words.Max(w => w.BoundingRect.Y + w.BoundingRect.Height);
-
-                        var rect = new Windows.Foundation.Rect(
-                                minX / 2.0, 
-                                minY / 2.0, 
-                                (maxX - minX) / 2.0, 
-                                (maxY - minY) / 2.0);
-
-                        var colors = SampleColors(pixels, (int)bitmapSource.PixelWidth, (int)bitmapSource.PixelHeight, rect);
-
-                        linesInfo.Add(new TranslatedLine 
-                        { 
-                            Text = cleanLine, 
-                            BoundingRect = rect,
-                            BackgroundColor = colors.bg,
-                            TextColor = colors.fg
-                        });
-                    }
-
-                    string detectedText = textBuilder.ToString().Trim();
-                    int chineseChars = detectedText.Count(c => c >= 0x4E00 && c <= 0x9FFF);
-                    bool isChinese = chineseChars > 0 && (double)chineseChars / detectedText.Length > 0.1;
-
-                    string translatedText = await TranslateTextAsync(detectedText, isChinese ? "zh-CN" : "en", isChinese ? "en" : "zh-CN");
-
-                    var translatedLinesArray = translatedText.Split(new[] { "\n", "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
-                    if (translatedLinesArray.Length == linesInfo.Count)
-                    {
-                        for (int i = 0; i < linesInfo.Count; i++)
-                        {
-                            linesInfo[i].Text = translatedLinesArray[i];
-                        }
-                    }
-                    else
-                    {
-                        if (linesInfo.Count > 0) linesInfo[0].Text = translatedText;
-                    }
-
                     return new TranslationResult
                     {
-                        Success = true,
-                        OriginalText = detectedText,
-                        TranslatedText = translatedText,
-                        Lines = linesInfo
+                        Success = false,
+                        ErrorMessage = string.IsNullOrWhiteSpace(ocrResult.ErrorMessage)
+                            ? "Êú™Ê£ÄÊµãÂà∞ÊñáÊú¨„ÄÇ"
+                            : ocrResult.ErrorMessage
                     };
                 }
+
+                var linesInfo = new List<TranslatedLine>();
+                var textBuilder = new StringBuilder();
+
+                foreach (var line in ocrResult.Lines)
+                {
+                    string cleanLine = (line.Text ?? string.Empty).Trim();
+                    if (string.IsNullOrEmpty(cleanLine)) continue;
+
+                    textBuilder.AppendLine(cleanLine);
+                    var rect = line.BoundingRect;
+                    var colors = SampleColors(pixels, bitmapSource.PixelWidth, bitmapSource.PixelHeight, rect);
+
+                    linesInfo.Add(new TranslatedLine
+                    {
+                        Text = cleanLine,
+                        BoundingRect = rect,
+                        BackgroundColor = colors.bg,
+                        TextColor = colors.fg
+                    });
+                }
+
+                string detectedText = textBuilder.ToString().Trim();
+                if (string.IsNullOrEmpty(detectedText))
+                {
+                    return new TranslationResult { Success = false, ErrorMessage = "Êú™Ê£ÄÊµãÂà∞ÊúâÊïàÊñáÊú¨„ÄÇ" };
+                }
+
+                string translatedText = await TranslateTextOnlyAsync(detectedText);
+
+                var translatedLinesArray = translatedText.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                if (translatedLinesArray.Length == linesInfo.Count)
+                {
+                    for (int i = 0; i < linesInfo.Count; i++)
+                        linesInfo[i].Text = translatedLinesArray[i];
+                }
+                else if (linesInfo.Count > 0)
+                {
+                    linesInfo[0].Text = translatedText;
+                }
+
+                return new TranslationResult
+                {
+                    Success = true,
+                    OriginalText = detectedText,
+                    TranslatedText = translatedText,
+                    Lines = linesInfo
+                };
             }
             catch (Exception ex)
             {
+                LogService.Error("AnalyzeAndTranslateAsync failed", ex);
                 return new TranslationResult { Success = false, ErrorMessage = ex.Message };
             }
         }
 
-        private byte[] GetPixels(BitmapSource source)
+        public async Task<string> TranslateTextOnlyAsync(string text, string sourceLang = "auto", string targetLang = null)
         {
-            int stride = (source.PixelWidth * source.Format.BitsPerPixel + 7) / 8;
-            byte[] pixels = new byte[source.PixelHeight * stride];
-            source.CopyPixels(pixels, stride, 0);
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+            if (string.IsNullOrEmpty(targetLang) || sourceLang == "auto")
+            {
+                int chineseChars = text.Count(c => c >= 0x4E00 && c <= 0x9FFF);
+                bool isChinese = chineseChars > 0 && (double)chineseChars / text.Length > 0.15;
+                sourceLang = isChinese ? "zh-CN" : "en";
+                targetLang = isChinese ? "en" : "zh-CN";
+            }
+
+            try
+            {
+                string googleRes = await TryGoogleTranslateAsync(text, sourceLang, targetLang);
+                if (!string.IsNullOrWhiteSpace(googleRes))
+                    return googleRes;
+            }
+            catch (Exception ex)
+            {
+                LogService.Error("Google translate failed, trying fallback", ex);
+            }
+
+            try
+            {
+                string fallbackRes = await TryMyMemoryTranslateAsync(text, sourceLang, targetLang);
+                if (!string.IsNullOrWhiteSpace(fallbackRes))
+                    return fallbackRes;
+            }
+            catch (Exception ex)
+            {
+                LogService.Error("MyMemory translate fallback failed", ex);
+            }
+
+            return "ÁøªËØëÊúçÂä°ÊöÇÊó∂‰∏çÂèØÁî®ÔºàËØ∑Ê£ÄÊü•ÁΩëÁªúËøûÊé•Êàñ‰ª£ÁêÜÁä∂ÊÄÅÔºâ„ÄÇ";
+        }
+
+        private static async Task<string> TryGoogleTranslateAsync(string text, string sl, string tl)
+        {
+            string url = $"https://translate.googleapis.com/translate_a/single?client=gtx&sl={Uri.EscapeDataString(sl)}&tl={Uri.EscapeDataString(tl)}&dt=t&q={Uri.EscapeDataString(text)}";
+            string json = await _http.GetStringAsync(url);
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+                return string.Empty;
+
+            var segments = doc.RootElement[0];
+            if (segments.ValueKind != JsonValueKind.Array)
+                return string.Empty;
+
+            var sb = new StringBuilder();
+            foreach (var seg in segments.EnumerateArray())
+            {
+                if (seg.ValueKind == JsonValueKind.Array && seg.GetArrayLength() > 0 && seg[0].ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(seg[0].GetString());
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static async Task<string> TryMyMemoryTranslateAsync(string text, string sl, string tl)
+        {
+            string sCode = sl.StartsWith("zh", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en";
+            string tCode = tl.StartsWith("zh", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en";
+            string url = $"https://api.mymemory.translated.net/get?q={Uri.EscapeDataString(text)}&langpair={sCode}|{tCode}";
+            string json = await _http.GetStringAsync(url);
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("responseData", out var respData)
+                && respData.TryGetProperty("translatedText", out var transProp)
+                && transProp.ValueKind == JsonValueKind.String)
+            {
+                return transProp.GetString()?.Trim() ?? string.Empty;
+            }
+            return string.Empty;
+        }
+
+        private static byte[] GetBgra32Pixels(BitmapSource source)
+        {
+            BitmapSource bgra = source;
+            if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32)
+            {
+                var fcb = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+                fcb.Freeze();
+                bgra = fcb;
+            }
+            int stride = bgra.PixelWidth * 4;
+            byte[] pixels = new byte[bgra.PixelHeight * stride];
+            bgra.CopyPixels(pixels, stride, 0);
             return pixels;
         }
 
-        private (string bg, string fg) SampleColors(byte[] pixels, int width, int height, Windows.Foundation.Rect rect)
+        private static (string bg, string fg) SampleColors(byte[] pixels, int width, int height, System.Windows.Rect rect)
         {
             int startX = (int)Math.Max(0, rect.X);
             int startY = (int)Math.Max(0, rect.Y);
             int endX = (int)Math.Min(width - 1, rect.X + rect.Width);
             int endY = (int)Math.Min(height - 1, rect.Y + rect.Height);
 
-            Dictionary<uint, int> colorCounts = new Dictionary<uint, int>();
-            
+            var colorCounts = new Dictionary<uint, int>();
+
             for (int y = startY; y <= endY; y += 2)
             {
                 for (int x = startX; x <= endX; x += 2)
@@ -180,7 +226,7 @@ namespace RefScrn.Services
                     byte g = pixels[index + 1];
                     byte r = pixels[index + 2];
                     uint color = ((uint)r << 16) | ((uint)g << 8) | b;
-                    
+
                     if (colorCounts.ContainsKey(color)) colorCounts[color]++;
                     else colorCounts[color] = 1;
                 }
@@ -211,7 +257,7 @@ namespace RefScrn.Services
             return (bgHex, $"#{fgColorVal:X6}");
         }
 
-        private double GetColorDistance(uint c1, uint c2)
+        private static double GetColorDistance(uint c1, uint c2)
         {
             int r1 = (int)((c1 >> 16) & 0xFF);
             int g1 = (int)((c1 >> 8) & 0xFF);
@@ -222,82 +268,6 @@ namespace RefScrn.Services
             int b2 = (int)(c2 & 0xFF);
 
             return Math.Sqrt(Math.Pow(r1 - r2, 2) + Math.Pow(g1 - g2, 2) + Math.Pow(b1 - b2, 2));
-        }
-
-        private async Task<string> TranslateTextAsync(string text, string sl = "auto", string tl = "zh-CN")
-        {
-            try
-            {
-                using (var client = new System.Net.Http.HttpClient())
-                {
-                    string url = $"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&q={Uri.EscapeDataString(text)}";
-                    var response = await client.GetStringAsync(url);
-                    
-                    using (var doc = System.Text.Json.JsonDocument.Parse(response))
-                    {
-                        var root = doc.RootElement;
-                        if (root.ValueKind == System.Text.Json.JsonValueKind.Array && root.GetArrayLength() > 0)
-                        {
-                            var firstArray = root[0];
-                            if (firstArray.ValueKind == System.Text.Json.JsonValueKind.Array)
-                            {
-                                string result = "";
-                                foreach (var item in firstArray.EnumerateArray())
-                                {
-                                    if (item.ValueKind == System.Text.Json.JsonValueKind.Array && item.GetArrayLength() > 0)
-                                    {
-                                        result += item[0].GetString();
-                                    }
-                                }
-                                return result;
-                            }
-                        }
-                        return "∑≠“Î ß∞‹";
-                    }
-                }
-            }
-            catch { return "∑≠“Î ß∞‹"; }
-        }
-
-        private async Task<SoftwareBitmap> ConvertToSoftwareBitmap(BitmapSource bitmapSource)
-        {
-            var stream = new InMemoryRandomAccessStream();
-            
-            try
-            {
-                var drawingVisual = new System.Windows.Media.DrawingVisual();
-                using (var context = drawingVisual.RenderOpen())
-                {
-                    context.DrawImage(bitmapSource, new System.Windows.Rect(0, 0, bitmapSource.Width * 2, bitmapSource.Height * 2));
-                }
-                
-                var rtb = new RenderTargetBitmap((int)(bitmapSource.Width * 2), (int)(bitmapSource.Height * 2), 96, 96, PixelFormats.Pbgra32);
-                rtb.Render(drawingVisual);
-                
-                var wpfEncoder = new PngBitmapEncoder();
-                wpfEncoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
-                
-                // œ»±‡¬ÎµΩ MemoryStream£¨»ª∫Û–¥»Î InMemoryRandomAccessStream
-                byte[] imageBytes;
-                using (var memStream = new MemoryStream())
-                {
-                    wpfEncoder.Save(memStream);
-                    imageBytes = memStream.ToArray();
-                }
-                
-                // ÷±Ω”–¥»Î◊÷Ω⁄ ˝◊ÈµΩ WinRT stream
-                await stream.WriteAsync(imageBytes.AsBuffer());
-                stream.Seek(0);
-                
-                var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
-                var softwareBitmap = await decoder.GetSoftwareBitmapAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied);
-                
-                return softwareBitmap;
-            }
-            finally
-            {
-                stream?.Dispose();
-            }
         }
     }
 }

@@ -1,52 +1,45 @@
-﻿using System.Threading;
-using System.Configuration;
-using System.Data;
+using System;
+using System.IO;
+using System.Threading;
 using System.Windows;
 using RefScrn.Services;
 
 namespace RefScrn;
 
-/// <summary>
-/// Interaction logic for App.xaml
-/// </summary>
 public partial class App : System.Windows.Application
 {
     private GlobalHotkeyService _hotkeyService;
     private SystemTrayService _trayService;
-    private Services.SettingsService _settingsService;
+    private SettingsService _settingsService;
     private SettingsWindow _settingsWindow;
-    private OverlayWindow _currentOverlay; // 跟踪当前打开的截图窗口
-    private Mutex _mutex; // Added for single instance
+    private OverlayWindow _currentOverlay;
+    private Mutex _mutex;
     private System.Diagnostics.Stopwatch _startupTimer;
 
     public App()
     {
         _startupTimer = System.Diagnostics.Stopwatch.StartNew();
-        
-        // Register Global Exception Handlers
+
         this.DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
         System.Threading.Tasks.TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
-        
+
         LogService.Info("=== App Instance Starting ===");
     }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        
-        LogService.Info("OnStartup initiated.");
 
-        // Ensure single instance
         const string appName = "RefScrn_SingleInstance_Mutex";
         bool createdNew;
-        try 
+        try
         {
             _mutex = new Mutex(true, appName, out createdNew);
             if (!createdNew)
             {
-                LogService.Info("Another instance is already running. Showing alert and shutting down.");
-                MessageBox.Show("程序已在运行中。\n请检查系统托盘中的 RefScrn 图标。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                LogService.Info("Another instance is already running.");
+                System.Windows.MessageBox.Show("程序已在运行中。\n请检查系统托盘中的 RefScrn 图标。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 Shutdown();
                 return;
             }
@@ -56,19 +49,19 @@ public partial class App : System.Windows.Application
             LogService.Error("Mutex creation failed", ex);
         }
 
-        try 
+        try
         {
-            LogService.Info("Initializing services...");
-            _settingsService = new Services.SettingsService();
+            _settingsService = new SettingsService();
+            ThemeManager.ApplyTheme(_settingsService.CurrentSettings.ThemeMode);
+
             _hotkeyService = new GlobalHotkeyService();
-            _trayService = new SystemTrayService(ShutdownApp, ShowSettings);
-            _trayService.ShowMessage("RefScrn", "已在后台运行。按 Alt+A 开始截图。");
-            LogService.Info("Services initialized successfully.");
+            _trayService = new SystemTrayService(ShutdownApp, ShowSettings, OnFullScreenCaptureRequested, OnHotkeyTriggered);
+            _trayService.ShowMessage("RefScrn", $"已在后台运行。按 {_settingsService.CurrentSettings.Hotkey} 开始截图。");
         }
         catch (Exception ex)
         {
             LogService.Error("Critical service initialization failed", ex);
-            MessageBox.Show($"启动失败: {ex.Message}\n详情请见日志: {LogService.GetLogPath()}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            System.Windows.MessageBox.Show($"启动失败: {ex.Message}\n详情请见日志: {LogService.GetLogPath()}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
             return;
         }
@@ -76,32 +69,33 @@ public partial class App : System.Windows.Application
         _startupTimer.Stop();
         LogService.Info($"[Performance] Startup took: {_startupTimer.ElapsedMilliseconds} ms");
 
-        // Create hidden MainWindow to receive header
-        try 
+        try
         {
-            var mainWindow = new MainWindow();
-            mainWindow.WindowStyle = WindowStyle.None;
-            mainWindow.ShowInTaskbar = false;
-            mainWindow.Width = 0;
-            mainWindow.Height = 0;
-            mainWindow.Opacity = 0;
-            mainWindow.Show(); // Must show to ensure Handle is created
-            mainWindow.Hide(); // Hide immediately (Handle remains valid)
+            var mainWindow = new MainWindow
+            {
+                WindowStyle = WindowStyle.None,
+                ShowInTaskbar = false,
+                Width = 0,
+                Height = 0,
+                Opacity = 0
+            };
+            mainWindow.Show();
+            mainWindow.Hide();
             this.MainWindow = mainWindow;
-            LogService.Info("Hidden background window created.");
         }
         catch (Exception ex)
         {
-             LogService.Error("Failed to create hidden main window", ex);
+            LogService.Error("Failed to create hidden main window", ex);
         }
 
         RegisterCurrentHotkey();
+        MemoryTrimmer.ScheduleTrim(2000);
     }
 
     private void OnDispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
     {
         LogService.Error("UI Thread Unhandled Exception", e.Exception);
-        MessageBox.Show($"发生程序错误 (UI): {e.Exception.Message}\n日志已保存至: {LogService.GetLogPath()}", "程序异常", MessageBoxButton.OK, MessageBoxImage.Error);
+        System.Windows.MessageBox.Show($"发生程序错误 (UI): {e.Exception.Message}\n日志已保存至: {LogService.GetLogPath()}", "程序异常", MessageBoxButton.OK, MessageBoxImage.Error);
         e.Handled = true;
     }
 
@@ -109,7 +103,7 @@ public partial class App : System.Windows.Application
     {
         var ex = e.ExceptionObject as Exception;
         LogService.Error("AppDomain Unhandled Exception", ex);
-        MessageBox.Show($"发生严重错误: {ex?.Message}\n程序即将退出。", "严重错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        System.Windows.MessageBox.Show($"发生严重错误: {ex?.Message}\n程序即将退出。", "严重错误", MessageBoxButton.OK, MessageBoxImage.Error);
     }
 
     private void OnUnobservedTaskException(object sender, System.Threading.Tasks.UnobservedTaskExceptionEventArgs e)
@@ -120,96 +114,136 @@ public partial class App : System.Windows.Application
 
     public void RegisterCurrentHotkey()
     {
-         if (MainWindow == null) return;
-         
-         // Parse hotkey string from settings
-         var hotkeyStr = _settingsService.CurrentSettings.Hotkey; // e.g., "Ctrl+Alt+A"
-         if (string.IsNullOrEmpty(hotkeyStr)) hotkeyStr = "Alt+A";
+        if (MainWindow == null) return;
 
-         try 
-         {
-             var (modifiers, key) = ParseHotkey(hotkeyStr);
-             _hotkeyService.Register(MainWindow, modifiers, key, OnHotkeyTriggered);
-             LogService.Info($"Hotkey registered: {hotkeyStr}");
-         }
-         catch(Exception ex)
-         {
-              LogService.Error($"Failed to register hotkey '{hotkeyStr}'", ex);
-              _trayService.ShowMessage("错误", $"快捷键 '{hotkeyStr}' 注册失败\n{ex.Message}");
-         }
+        _hotkeyService.UnregisterAll();
+
+        var hotkeyStr = _settingsService.CurrentSettings.Hotkey;
+        if (string.IsNullOrEmpty(hotkeyStr)) hotkeyStr = "Alt+A";
+
+        try
+        {
+            var (modifiers, key) = ParseHotkey(hotkeyStr);
+            _hotkeyService.Register(MainWindow, modifiers, key, OnHotkeyTriggered);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"Failed to register hotkey '{hotkeyStr}'", ex);
+            _trayService.ShowMessage("错误", $"快捷键 '{hotkeyStr}' 注册失败\n{ex.Message}");
+        }
+
+        var fsHotkeyStr = _settingsService.CurrentSettings.FullScreenHotkey;
+        if (string.IsNullOrEmpty(fsHotkeyStr)) fsHotkeyStr = "Shift+Alt+A";
+
+        try
+        {
+            var (fsModifiers, fsKey) = ParseHotkey(fsHotkeyStr);
+            _hotkeyService.Register(MainWindow, fsModifiers, fsKey, OnFullScreenCaptureRequested);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"Failed to register full screen hotkey '{fsHotkeyStr}'", ex);
+            _trayService.ShowMessage("错误", $"全屏截图快捷键 '{fsHotkeyStr}' 注册失败\n{ex.Message}");
+        }
     }
 
-    private (System.Windows.Input.ModifierKeys, System.Windows.Input.Key) ParseHotkey(string hotkey)
+    private static (System.Windows.Input.ModifierKeys, System.Windows.Input.Key) ParseHotkey(string hotkey)
     {
-        System.Windows.Input.ModifierKeys mods = System.Windows.Input.ModifierKeys.None;
-        if (hotkey.Contains("Ctrl")) mods |= System.Windows.Input.ModifierKeys.Control;
-        if (hotkey.Contains("Alt")) mods |= System.Windows.Input.ModifierKeys.Alt;
-        if (hotkey.Contains("Shift")) mods |= System.Windows.Input.ModifierKeys.Shift;
-        if (hotkey.Contains("Win")) mods |= System.Windows.Input.ModifierKeys.Windows;
+        var mods = System.Windows.Input.ModifierKeys.None;
+        if (hotkey.Contains("Ctrl", StringComparison.OrdinalIgnoreCase)) mods |= System.Windows.Input.ModifierKeys.Control;
+        if (hotkey.Contains("Alt", StringComparison.OrdinalIgnoreCase)) mods |= System.Windows.Input.ModifierKeys.Alt;
+        if (hotkey.Contains("Shift", StringComparison.OrdinalIgnoreCase)) mods |= System.Windows.Input.ModifierKeys.Shift;
+        if (hotkey.Contains("Win", StringComparison.OrdinalIgnoreCase)) mods |= System.Windows.Input.ModifierKeys.Windows;
 
         string keyStr = hotkey.Split('+').Last();
-        
-        // Use KeyConverter for more robust parsing
-        try 
+        try
         {
             var converter = new System.Windows.Input.KeyConverter();
-            var keyObj = converter.ConvertFromString(keyStr);
-            if (keyObj is System.Windows.Input.Key k)
-            {
+            if (converter.ConvertFromString(keyStr) is System.Windows.Input.Key k)
                 return (mods, k);
-            }
         }
-        catch 
+        catch
         {
-            // Fallback to Enum.TryParse if Converter fails
             if (Enum.TryParse(keyStr, out System.Windows.Input.Key kEnum))
-            {
                 return (mods, kEnum);
-            }
         }
 
-        return (System.Windows.Input.ModifierKeys.Alt, System.Windows.Input.Key.A); // Fallback
+        return (System.Windows.Input.ModifierKeys.Alt, System.Windows.Input.Key.A);
     }
 
     private void OnHotkeyTriggered()
     {
-        Console.WriteLine("App.OnHotkeyTriggered: Hotkey pressed!");
-        
-        // 如果已经有打开的 OverlayWindow，先关闭它
         if (_currentOverlay != null && _currentOverlay.IsLoaded)
         {
             _currentOverlay.Close();
             _currentOverlay = null;
-            return; // 本次按键用于关闭现有窗口
+            return;
         }
-        
+
         try
         {
             var (screenshot, bounds) = ScreenCaptureService.CaptureScreenUnderMouse();
-            _currentOverlay = new OverlayWindow(screenshot, bounds.Left, bounds.Top, _settingsService.CurrentSettings);
-            _currentOverlay.Closed += (s, e) => _currentOverlay = null; // 窗口关闭时清空引用
+            var detectedWindows = ScreenCaptureService.GetVisibleWindowBoundsOnMonitor(bounds);
+            _currentOverlay = new OverlayWindow(screenshot, bounds.Left, bounds.Top, _settingsService.CurrentSettings, _settingsService, detectedWindows);
+            _currentOverlay.Closed += (s, e) => _currentOverlay = null;
             _currentOverlay.Show();
         }
         catch (Exception ex)
         {
-            System.Windows.MessageBox.Show($"Capture failed: {ex.Message}");
+            LogService.Error("Failed to trigger screenshot overlay", ex);
+            System.Windows.MessageBox.Show($"截图失败: {ex.Message}");
+        }
+    }
+
+    private void OnFullScreenCaptureRequested()
+    {
+        try
+        {
+            var (screenshot, _) = ScreenCaptureService.CaptureScreenUnderMouse();
+            System.Windows.Clipboard.SetImage(screenshot);
+
+            string saveDir = _settingsService.CurrentSettings.DefaultSavePath;
+            if (string.IsNullOrEmpty(saveDir) || !Directory.Exists(saveDir))
+            {
+                saveDir = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            }
+
+            string filename = $"Screenshot_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+            string filepath = Path.Combine(saveDir, filename);
+
+            using (var fileStream = new FileStream(filepath, FileMode.Create))
+            {
+                var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(screenshot));
+                encoder.Save(fileStream);
+            }
+
+            LogService.Info($"Full screen captured and saved to: {filepath}");
+            _trayService.ShowMessage("截图成功", $"全屏截图已复制到剪贴板并保存至:\n{filepath}");
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("Failed to capture full screen", ex);
+            _trayService.ShowMessage("截图失败", $"保存全屏截图时发生错误:\n{ex.Message}");
+        }
+        finally
+        {
+            MemoryTrimmer.ScheduleTrim(600);
         }
     }
 
     private void ShutdownApp() => Current.Shutdown();
-    
+
     private void ShowSettings()
     {
         if (_settingsWindow == null || !_settingsWindow.IsLoaded)
         {
             _settingsWindow = new SettingsWindow(_settingsService);
-            _settingsWindow.Closed += (s, e) => 
+            _settingsWindow.Closed += (s, e) =>
             {
                 _settingsWindow = null;
-                // Reload settings and re-register hotkey
                 RegisterCurrentHotkey();
-                // Persist settings explicitly just in case
-                _settingsService.Save();
+                MemoryTrimmer.ScheduleTrim(600);
             };
             _settingsWindow.Show();
         }
@@ -222,9 +256,10 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         LogService.Info("App exiting...");
+        ThemeManager.Dispose();
         _trayService?.Dispose();
         _hotkeyService?.Dispose();
-        _mutex?.ReleaseMutex(); // Release the mutex on exit
+        try { _mutex?.ReleaseMutex(); } catch { }
         base.OnExit(e);
     }
 }

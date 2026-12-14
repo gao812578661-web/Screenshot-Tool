@@ -2,11 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Windows.Graphics.Imaging;
-using Windows.Media.Ocr;
+using Windows.Globalization;
+using WinRtImaging = Windows.Graphics.Imaging;
+using WinRtOcr = Windows.Media.Ocr;
+using WinRtStreams = Windows.Storage.Streams;
 
 namespace RefScrn.Services
 {
@@ -25,106 +29,167 @@ namespace RefScrn.Services
 
     public class OcrService
     {
-        private OcrEngine _ocrEngine;
-
         public async Task<ScannedTextResult> RecognizeTextAsync(BitmapSource bitmapSource)
         {
             var result = new ScannedTextResult();
+            if (bitmapSource == null)
+            {
+                result.ErrorMessage = "图像为空，无法识别。";
+                return result;
+            }
 
             try
             {
-                if (_ocrEngine == null)
+                double scale = 1.0;
+                BitmapSource inputBitmap = bitmapSource;
+                if (bitmapSource.PixelWidth < 200 || bitmapSource.PixelHeight < 200)
                 {
-                    // Try to initialize OCR engine with preferred languages
-                    // 1. Chinese (Simplified)
-                    // 2. English
-                    // 3. Any available
-                    var preferLang = OcrEngine.AvailableRecognizerLanguages
-                        .FirstOrDefault(l => l.LanguageTag.StartsWith("zh-Hans", StringComparison.OrdinalIgnoreCase)) 
-                        ?? OcrEngine.AvailableRecognizerLanguages
-                        .FirstOrDefault(l => l.LanguageTag.StartsWith("en", StringComparison.OrdinalIgnoreCase))
-                        ?? OcrEngine.AvailableRecognizerLanguages.FirstOrDefault();
-
-                    if (preferLang == null)
-                    {
-                        result.Success = false;
-                        result.ErrorMessage = "δ��װ OCR ���԰� (���� Windows ����������)";
-                        return result;
-                    }
-
-                    _ocrEngine = OcrEngine.TryCreateFromLanguage(preferLang);
+                    scale = 2.0;
+                    var tb = new TransformedBitmap(bitmapSource, new ScaleTransform(scale, scale));
+                    tb.Freeze();
+                    inputBitmap = tb;
                 }
 
-                if (_ocrEngine == null)
+                byte[] pngBytes;
+                using (var ms = new MemoryStream())
                 {
-                    result.Success = false;
-                    result.ErrorMessage = "�޷���ʼ�� OCR ����";
+                    var encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(inputBitmap));
+                    encoder.Save(ms);
+                    pngBytes = ms.ToArray();
+                }
+
+                using var ras = new WinRtStreams.InMemoryRandomAccessStream();
+                using (var writer = new WinRtStreams.DataWriter(ras.GetOutputStreamAt(0)))
+                {
+                    writer.WriteBytes(pngBytes);
+                    await writer.StoreAsync();
+                    await writer.FlushAsync();
+                }
+                ras.Seek(0);
+
+                var decoder = await WinRtImaging.BitmapDecoder.CreateAsync(ras);
+                using var softwareBitmap = await decoder.GetSoftwareBitmapAsync(
+                    WinRtImaging.BitmapPixelFormat.Bgra8,
+                    WinRtImaging.BitmapAlphaMode.Premultiplied);
+
+                var engine = CreateBestEngine();
+                if (engine == null)
+                {
+                    result.ErrorMessage = "当前系统未安装可用的 Windows OCR 语言包（请检查系统语言设置）。";
                     return result;
                 }
 
-                using (var softwareBitmap = await ConvertToSoftwareBitmap(bitmapSource))
+                var ocrResult = await engine.RecognizeAsync(softwareBitmap);
+
+                // 若默认中文引擎未识别出内容，尝试用英文/其他可用语言再识别一次
+                if ((ocrResult == null || ocrResult.Lines.Count == 0))
                 {
-                    var ocrResult = await _ocrEngine.RecognizeAsync(softwareBitmap);
-                    
-                    if (ocrResult == null)
+                    var fallbackEngine = WinRtOcr.OcrEngine.TryCreateFromLanguage(new Language("en-US"))
+                        ?? WinRtOcr.OcrEngine.AvailableRecognizerLanguages.Select(WinRtOcr.OcrEngine.TryCreateFromLanguage).FirstOrDefault(e => e != null);
+                    if (fallbackEngine != null && fallbackEngine.RecognizerLanguage.LanguageTag != engine.RecognizerLanguage.LanguageTag)
                     {
-                        result.Success = false;
-                        result.ErrorMessage = "OCR ʶ���޽��";
-                        return result;
+                        ocrResult = await fallbackEngine.RecognizeAsync(softwareBitmap);
+                    }
+                }
+
+                if (ocrResult == null || ocrResult.Lines.Count == 0)
+                {
+                    result.Success = true;
+                    return result;
+                }
+
+                foreach (var line in ocrResult.Lines)
+                {
+                    if (line.Words.Count == 0) continue;
+
+                    double minX = double.MaxValue, minY = double.MaxValue;
+                    double maxX = double.MinValue, maxY = double.MinValue;
+                    foreach (var word in line.Words)
+                    {
+                        var r = word.BoundingRect;
+                        if (r.X < minX) minX = r.X;
+                        if (r.Y < minY) minY = r.Y;
+                        if (r.X + r.Width > maxX) maxX = r.X + r.Width;
+                        if (r.Y + r.Height > maxY) maxY = r.Y + r.Height;
                     }
 
-                    result.Lines = ocrResult.Lines.Select(line =>
+                    string text = JoinWordsSmartly(line.Words);
+                    if (string.IsNullOrWhiteSpace(text)) continue;
+
+                    result.Lines.Add(new ScannedTextLine
                     {
-                        // Calculate bounding rect from words
-                        double minX = double.MaxValue, minY = double.MaxValue;
-                        double maxX = double.MinValue, maxY = double.MinValue;
-                        
-                        foreach (var word in line.Words)
-                        {
-                            if (word.BoundingRect.X < minX) minX = word.BoundingRect.X;
-                            if (word.BoundingRect.Y < minY) minY = word.BoundingRect.Y;
-                            if (word.BoundingRect.Right > maxX) maxX = word.BoundingRect.Right;
-                            if (word.BoundingRect.Bottom > maxY) maxY = word.BoundingRect.Bottom;
-                        }
-
-                        // If line has no words (shouldn't happen), use default
-                        if (minX == double.MaxValue) return new ScannedTextLine { Text = line.Text, BoundingRect = new System.Windows.Rect() };
-
-                        return new ScannedTextLine 
-                        { 
-                            Text = line.Text,
-                            BoundingRect = new System.Windows.Rect(minX, minY, maxX - minX, maxY - minY)
-                        };
-
-                    }).ToList();
-                    
-                    result.Success = true;
+                        Text = text,
+                        BoundingRect = new System.Windows.Rect(
+                            minX / scale,
+                            minY / scale,
+                            Math.Max(1, (maxX - minX) / scale),
+                            Math.Max(1, (maxY - minY) / scale))
+                    });
                 }
+
+                result.Success = true;
             }
             catch (Exception ex)
             {
+                LogService.Error("WinRT OCR failed", ex);
                 result.Success = false;
-                result.ErrorMessage = $"OCR �쳣: {ex.Message}";
+                result.ErrorMessage = $"OCR 识别异常: {ex.Message}";
             }
 
             return result;
         }
 
-        private async Task<SoftwareBitmap> ConvertToSoftwareBitmap(BitmapSource bitmapSource)
+        private static WinRtOcr.OcrEngine CreateBestEngine()
         {
-            using (var memoryStream = new MemoryStream())
+            var zhLang = new Language("zh-Hans-CN");
+            if (WinRtOcr.OcrEngine.IsLanguageSupported(zhLang))
             {
-                var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmapSource));
-                encoder.Save(memoryStream);
-                memoryStream.Seek(0, SeekOrigin.Begin);
-
-                var randomAccessStream = memoryStream.AsRandomAccessStream();
-                var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(randomAccessStream);
-                var softwareBitmap = await decoder.GetSoftwareBitmapAsync();
-                
-                return softwareBitmap;
+                var zh = WinRtOcr.OcrEngine.TryCreateFromLanguage(zhLang);
+                if (zh != null) return zh;
             }
+
+            var userEngine = WinRtOcr.OcrEngine.TryCreateFromUserProfileLanguages();
+            if (userEngine != null) return userEngine;
+
+            foreach (var lang in WinRtOcr.OcrEngine.AvailableRecognizerLanguages)
+            {
+                var e = WinRtOcr.OcrEngine.TryCreateFromLanguage(lang);
+                if (e != null) return e;
+            }
+
+            return null;
         }
+
+        private static string JoinWordsSmartly(IReadOnlyList<WinRtOcr.OcrWord> words)
+        {
+            if (words.Count == 0) return string.Empty;
+            if (words.Count == 1) return words[0].Text;
+
+            var sb = new StringBuilder();
+            for (int i = 0; i < words.Count; i++)
+            {
+                string cur = words[i].Text ?? string.Empty;
+                if (i > 0 && cur.Length > 0 && sb.Length > 0)
+                {
+                    char prevLast = sb[sb.Length - 1];
+                    char curFirst = cur[0];
+                    if (!IsCjk(prevLast) || !IsCjk(curFirst))
+                    {
+                        if (IsAsciiWordChar(prevLast) && IsAsciiWordChar(curFirst))
+                            sb.Append(' ');
+                        else if ((IsCjk(prevLast) && IsAsciiWordChar(curFirst)) || (IsAsciiWordChar(prevLast) && IsCjk(curFirst)))
+                            sb.Append(' ');
+                    }
+                }
+                sb.Append(cur);
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static bool IsCjk(char c) => c >= 0x4E00 && c <= 0x9FFF;
+
+        private static bool IsAsciiWordChar(char c) =>
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -9,7 +9,9 @@ namespace RefScrn.Services
     {
         public bool AutoStart { get; set; } = false;
         public string Hotkey { get; set; } = "Alt+A";
+        public string FullScreenHotkey { get; set; } = "Shift+Alt+A";
         public string DefaultSavePath { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+        public string ThemeMode { get; set; } = "System";
     }
 
     public class SettingsService
@@ -20,7 +22,18 @@ namespace RefScrn.Services
 
         public SettingsService()
         {
-            _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
+            var appDataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "RefScrn");
+            Directory.CreateDirectory(appDataDir);
+            _configPath = Path.Combine(appDataDir, ConfigFileName);
+
+            var legacyPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
+            if (!File.Exists(_configPath) && File.Exists(legacyPath))
+            {
+                try { File.Copy(legacyPath, _configPath, overwrite: false); } catch { }
+            }
+
             Load();
         }
 
@@ -33,14 +46,17 @@ namespace RefScrn.Services
                     var json = File.ReadAllText(_configPath);
                     var settings = JsonSerializer.Deserialize<AppSettings>(json);
                     CurrentSettings = settings ?? new AppSettings();
+                    if (string.IsNullOrWhiteSpace(CurrentSettings.ThemeMode))
+                        CurrentSettings.ThemeMode = "System";
                 }
                 else
                 {
                     CurrentSettings = new AppSettings();
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                LogService.Error("Load settings failed", ex);
                 CurrentSettings = new AppSettings();
             }
         }
@@ -50,12 +66,14 @@ namespace RefScrn.Services
             try
             {
                 var json = JsonSerializer.Serialize(CurrentSettings, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(_configPath, json);
+                var tmpPath = _configPath + ".tmp";
+                File.WriteAllText(tmpPath, json);
+                File.Move(tmpPath, _configPath, overwrite: true);
                 SetAutoStart(CurrentSettings.AutoStart);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error saving settings: {ex.Message}");
+                LogService.Error("Save settings failed", ex);
             }
         }
 
@@ -67,28 +85,22 @@ namespace RefScrn.Services
                 var process = System.Diagnostics.Process.GetCurrentProcess();
                 var mainModule = process.MainModule;
                 if (mainModule == null) return;
-                
+
                 string assemblyLocation = mainModule.FileName;
                 if (string.IsNullOrEmpty(assemblyLocation)) return;
-                
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true))
+
+                using RegistryKey key = Registry.CurrentUser.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true);
+                if (key != null)
                 {
-                    if (key != null)
-                    {
-                        if (enable)
-                        {
-                            key.SetValue(keyName, assemblyLocation);
-                        }
-                        else
-                        {
-                            key.DeleteValue(keyName, false);
-                        }
-                    }
+                    if (enable)
+                        key.SetValue(keyName, assemblyLocation);
+                    else
+                        key.DeleteValue(keyName, false);
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error setting auto-start: {ex.Message}");
+                LogService.Error("SetAutoStart failed", ex);
             }
         }
     }

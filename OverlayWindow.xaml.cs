@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using RefScrn.Services;
 
 namespace RefScrn
 {
@@ -17,7 +18,15 @@ namespace RefScrn
         private bool _isSelecting = false;
         private int _resizeHandleIndex = -1; // -1: none, -2: move, 0-7: handles, 8: new
         private System.Windows.Media.RectangleGeometry _selectionGeometry;
+        private System.Windows.Media.RectangleGeometry _fullScreenGeometry;
         private System.Windows.Media.CombinedGeometry _maskGeometry;
+
+        // Auto Window Detection State
+        private readonly IReadOnlyList<System.Drawing.Rectangle> _rawDetectedWindows;
+        private readonly List<System.Windows.Rect> _detectedWindowRects = new List<System.Windows.Rect>();
+        private bool _hasSelection = false;
+        private bool _dragMoved = false;
+        private System.Windows.Rect? _hoveredWindowRect;
 
         // Annotation State
         private enum AnnotationTool { None, Rectangle, Ellipse, Arrow, Brush, Text, Mosaic }
@@ -31,10 +40,13 @@ namespace RefScrn
         private Services.TranslationService _translationService;
 
         private Services.AppSettings _settings;
+        private Services.SettingsService _settingsService;
         private BitmapSource _originalScreenshot;
         private BitmapSource _mosaicBitmap;
         private double _scaleX = 1.0;
         private double _scaleY = 1.0;
+        private double _physicalX;
+        private double _physicalY;
 
         private void InitMosaicBitmap()
         {
@@ -51,32 +63,161 @@ namespace RefScrn
             // NearestNeighbor on the Shape will make it pixelated.
         }
 
-        public OverlayWindow(BitmapSource screenshot, double x, double y, Services.AppSettings settings = null)
+        public OverlayWindow(
+            BitmapSource screenshot,
+            double x,
+            double y,
+            Services.AppSettings settings = null,
+            Services.SettingsService settingsService = null,
+            IReadOnlyList<System.Drawing.Rectangle> detectedWindows = null)
         {
-            InitializeComponent();
-            _originalScreenshot = screenshot;
-            BackgroundImage.Source = screenshot;
-            _settings = settings;
+            LogService.Info($"OverlayWindow: Initializing at Physical ({x}, {y})");
+            try 
+            {
+                InitializeComponent();
+                _originalScreenshot = screenshot;
+                BackgroundImage.Source = screenshot;
+                _settings = settings;
+                _settingsService = settingsService;
+                _rawDetectedWindows = detectedWindows ?? Array.Empty<System.Drawing.Rectangle>();
 
-            // Calculate DPI Scale for the target monitor
-            GetDpiScale(x, y, out _scaleX, out _scaleY);
+                _physicalX = x;
+                _physicalY = y;
 
-            // Convert Pixels (from Screenshot/Screen.Bounds) to WPF DIUs
-            this.Width = screenshot.PixelWidth / _scaleX;
-            this.Height = screenshot.PixelHeight / _scaleY;
-            this.Left = x / _scaleX;
-            this.Top = y / _scaleY;
+                // Calculate DPI Scale for the target monitor
+                GetDpiScale(x, y, out _scaleX, out _scaleY);
+                LogService.Info($"OverlayWindow: Detected DPI Scale ({_scaleX}, {_scaleY})");
 
-            _selectionGeometry = new System.Windows.Media.RectangleGeometry(new System.Windows.Rect(0, 0, 0, 0));
-            _maskGeometry = new System.Windows.Media.CombinedGeometry(
-                System.Windows.Media.GeometryCombineMode.Exclude,
-                new System.Windows.Media.RectangleGeometry(new System.Windows.Rect(0, 0, 10000, 10000)),
-                _selectionGeometry);
+                // 1. Position window using Logic coordinates (WPF units)
+                this.Left = _physicalX / _scaleX;
+                this.Top = _physicalY / _scaleY;
+                LogService.Info($"OverlayWindow: Set Position to Logic ({this.Left}, {this.Top})");
 
-            MaskPath.Data = _maskGeometry;
+                // 2. Window size in Logic units (must cover full screen logic bounds)
+                this.Width = screenshot.PixelWidth / _scaleX;
+                this.Height = screenshot.PixelHeight / _scaleY;
+                LogService.Info($"OverlayWindow: Set Size to Logic ({this.Width}x{this.Height})");
+
+                _selectionGeometry = new System.Windows.Media.RectangleGeometry(new System.Windows.Rect(0, 0, 0, 0));
+                _fullScreenGeometry = new System.Windows.Media.RectangleGeometry(new System.Windows.Rect(0, 0, this.Width, this.Height));
+                _maskGeometry = new System.Windows.Media.CombinedGeometry(
+                    System.Windows.Media.GeometryCombineMode.Exclude,
+                    _fullScreenGeometry,
+                    _selectionGeometry);
+
+                MaskPath.Data = _maskGeometry;
+                RebuildDetectedWindowRects();
+                this.Loaded += OnOverlayLoaded;
+                
+                // Set initial color (Red #FF3B30)
+                _drawColor = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 59, 48));
+
+                LogService.Info("OverlayWindow: Initialization complete.");
+            }
+            catch (Exception ex)
+            {
+                LogService.Error("OverlayWindow: Constructor failed", ex);
+                throw;
+            }
+        }
+
+        private void OnOverlayLoaded(object sender, RoutedEventArgs e)
+        {
+            if (!_hasSelection)
+            {
+                var cursor = System.Windows.Forms.Cursor.Position;
+                var initialPos = new System.Windows.Point(
+                    Math.Clamp((cursor.X - _physicalX) / _scaleX, 0, this.Width),
+                    Math.Clamp((cursor.Y - _physicalY) / _scaleY, 0, this.Height));
+                UpdateHoverSelection(initialPos);
+            }
+        }
+
+        private void RebuildDetectedWindowRects()
+        {
+            _detectedWindowRects.Clear();
+            if (_rawDetectedWindows == null || _scaleX <= 0 || _scaleY <= 0) return;
+
+            foreach (var raw in _rawDetectedWindows)
+            {
+                double lx = (raw.Left - _physicalX) / _scaleX;
+                double ly = (raw.Top - _physicalY) / _scaleY;
+                double lw = raw.Width / _scaleX;
+                double lh = raw.Height / _scaleY;
+
+                double clampedLeft = Math.Max(0, lx);
+                double clampedTop = Math.Max(0, ly);
+                double clampedRight = Math.Min(this.Width, lx + lw);
+                double clampedBottom = Math.Min(this.Height, ly + lh);
+
+                if (clampedRight - clampedLeft >= 10 && clampedBottom - clampedTop >= 10)
+                {
+                    _detectedWindowRects.Add(new System.Windows.Rect(
+                        clampedLeft,
+                        clampedTop,
+                        clampedRight - clampedLeft,
+                        clampedBottom - clampedTop));
+                }
+            }
+        }
+
+        private System.Windows.Rect FindDetectedWindowAt(System.Windows.Point pos)
+        {
+            foreach (var r in _detectedWindowRects)
+            {
+                if (r.Contains(pos))
+                    return r;
+            }
+            return new System.Windows.Rect(0, 0, this.Width, this.Height);
+        }
+
+        private void UpdateHoverSelection(System.Windows.Point pos)
+        {
+            var rect = FindDetectedWindowAt(pos);
+            if (_hoveredWindowRect == null || _hoveredWindowRect.Value != rect)
+            {
+                _hoveredWindowRect = rect;
+                UpdateSelection(rect, showToolbar: false);
+            }
+            this.Cursor = System.Windows.Input.Cursors.Cross;
+        }
+
+        private void ResetToHoverMode(System.Windows.Point currentPos)
+        {
+            _hasSelection = false;
+            _isSelecting = false;
+            _isDrawing = false;
+            _dragMoved = false;
+            _resizeHandleIndex = -1;
+            _currentTool = AnnotationTool.None;
+            UpdateToolHighlight();
+            AnnotationCanvas.Children.Clear();
+            UpdateUndoState();
+            TranslationResultOverlay.Children.Clear();
+            TranslationResultOverlay.Visibility = Visibility.Collapsed;
+            ToolbarArea.Visibility = Visibility.Collapsed;
+            ColorPanel.Visibility = Visibility.Collapsed;
+            _hoveredWindowRect = null;
+            UpdateHoverSelection(currentPos);
+        }
+
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            _scaleX = newDpi.DpiScaleX;
+            _scaleY = newDpi.DpiScaleY;
+
+            this.Width = _originalScreenshot.PixelWidth / _scaleX;
+            this.Height = _originalScreenshot.PixelHeight / _scaleY;
+            this.Left = _physicalX / _scaleX;
+            this.Top = _physicalY / _scaleY;
+            if (_fullScreenGeometry != null)
+            {
+                _fullScreenGeometry.Rect = new System.Windows.Rect(0, 0, this.Width, this.Height);
+            }
+            RebuildDetectedWindowRects();
             
-            // Set initial color (Red #FF3B30)
-            _drawColor = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 59, 48)); 
+            LogService.Info($"OverlayWindow: OnDpiChanged triggered. New Scale: ({_scaleX}, {_scaleY}). Adjusted Window Size: {this.Width}x{this.Height}");
         }
 
         protected override void OnPreviewMouseDown(System.Windows.Input.MouseButtonEventArgs e)
@@ -85,7 +226,7 @@ namespace RefScrn
 
             var pos = e.GetPosition(this);
 
-            if (_currentTool != AnnotationTool.None && _selectionGeometry.Rect.Contains(pos))
+            if (_hasSelection && _currentTool != AnnotationTool.None && _selectionGeometry.Rect.Contains(pos))
             {
                 // 检查是否点击了文字块，如果是则不拦截，让事件传递到文字块处理拖动
                 var hitElement = e.OriginalSource as FrameworkElement;
@@ -112,18 +253,26 @@ namespace RefScrn
             if (e.LeftButton == System.Windows.Input.MouseButtonState.Pressed)
             {
                 _startPoint = pos;
-                _resizeHandleIndex = GetHandleIndex(pos);
-
+                _dragMoved = false;
                 _isSelecting = true;
-                if (_resizeHandleIndex != -1)
+
+                if (!_hasSelection)
                 {
-                    _startRect = _selectionGeometry.Rect;
+                    _resizeHandleIndex = 8;
+                    _startRect = _hoveredWindowRect ?? FindDetectedWindowAt(pos);
                 }
                 else
                 {
-                    _resizeHandleIndex = 8;
-                    _startRect = new System.Windows.Rect(pos, pos);
-                    UpdateSelection(_startRect);
+                    _resizeHandleIndex = GetHandleIndex(pos);
+                    if (_resizeHandleIndex != -1)
+                    {
+                        _startRect = _selectionGeometry.Rect;
+                    }
+                    else
+                    {
+                        _resizeHandleIndex = 8;
+                        _startRect = _selectionGeometry.Rect;
+                    }
                 }
                 this.CaptureMouse();
             }
@@ -132,6 +281,10 @@ namespace RefScrn
                 if (_activeTextBox != null)
                 {
                     FinalizeText();
+                }
+                else if (_hasSelection)
+                {
+                    ResetToHoverMode(pos);
                 }
                 else
                 {
@@ -156,16 +309,39 @@ namespace RefScrn
                 {
                     double offsetX = currentPoint.X - _startPoint.X;
                     double offsetY = currentPoint.Y - _startPoint.Y;
-                    UpdateSelection(new System.Windows.Rect(_startRect.X + offsetX, _startRect.Y + offsetY, _startRect.Width, _startRect.Height));
+                    double maxLeft = Math.Max(0, this.Width - _startRect.Width);
+                    double maxTop = Math.Max(0, this.Height - _startRect.Height);
+                    double newLeft = Math.Clamp(_startRect.X + offsetX, 0, maxLeft);
+                    double newTop = Math.Clamp(_startRect.Y + offsetY, 0, maxTop);
+                    UpdateSelection(new System.Windows.Rect(newLeft, newTop, _startRect.Width, _startRect.Height), showToolbar: false);
                 }
                 else if (_resizeHandleIndex == 8)
                 {
-                    UpdateSelection(new System.Windows.Rect(_startPoint, currentPoint));
+                    if (!_dragMoved && (Math.Abs(currentPoint.X - _startPoint.X) > 4 || Math.Abs(currentPoint.Y - _startPoint.Y) > 4))
+                    {
+                        _dragMoved = true;
+                    }
+
+                    if (_dragMoved)
+                    {
+                        double x1 = Math.Clamp(_startPoint.X, 0, this.Width);
+                        double y1 = Math.Clamp(_startPoint.Y, 0, this.Height);
+                        double x2 = Math.Clamp(currentPoint.X, 0, this.Width);
+                        double y2 = Math.Clamp(currentPoint.Y, 0, this.Height);
+                        var dragRect = new System.Windows.Rect(
+                            new System.Windows.Point(Math.Min(x1, x2), Math.Min(y1, y2)),
+                            new System.Windows.Point(Math.Max(x1, x2), Math.Max(y1, y2)));
+                        UpdateSelection(dragRect, showToolbar: false);
+                    }
                 }
                 else
                 {
                     HandleResize(_resizeHandleIndex, currentPoint);
                 }
+            }
+            else if (!_hasSelection)
+            {
+                UpdateHoverSelection(currentPoint);
             }
             else
             {
@@ -185,10 +361,59 @@ namespace RefScrn
 
             if (_isSelecting)
             {
+                int handle = _resizeHandleIndex;
+                bool moved = _dragMoved;
                 _isSelecting = false;
                 _resizeHandleIndex = -1;
+                _dragMoved = false;
                 this.ReleaseMouseCapture();
-                UpdateToolbarPosition(_selectionGeometry.Rect);
+
+                if (handle == 8)
+                {
+                    if (!moved)
+                    {
+                        if (!_hasSelection)
+                        {
+                            _hasSelection = true;
+                            var commitRect = _hoveredWindowRect ?? FindDetectedWindowAt(e.GetPosition(this));
+                            UpdateSelection(commitRect, showToolbar: true);
+                        }
+                        else
+                        {
+                            UpdateToolbarPosition(_selectionGeometry.Rect);
+                        }
+                    }
+                    else
+                    {
+                        if (_selectionGeometry.Rect.Width >= 5 && _selectionGeometry.Rect.Height >= 5)
+                        {
+                            _hasSelection = true;
+                            UpdateToolbarPosition(_selectionGeometry.Rect);
+                        }
+                        else
+                        {
+                            ResetToHoverMode(e.GetPosition(this));
+                        }
+                    }
+                }
+                else
+                {
+                    UpdateToolbarPosition(_selectionGeometry.Rect);
+                }
+            }
+        }
+
+        protected override void OnMouseDoubleClick(System.Windows.Input.MouseButtonEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (e.ChangedButton == MouseButton.Left &&
+                !IsTouchToolbar(e.OriginalSource) &&
+                _hasSelection &&
+                _currentTool == AnnotationTool.None &&
+                _selectionGeometry.Rect.Contains(e.GetPosition(this)))
+            {
+                SaveToClipboard();
+                this.Close();
             }
         }
 
@@ -471,19 +696,58 @@ namespace RefScrn
                 {
                     if (_currentTool == tool)
                     {
-                        // Toggle Color Panel if clicking the same tool
-                        ColorPanel.Visibility = (ColorPanel.Visibility == Visibility.Visible) 
-                            ? Visibility.Collapsed 
+                        ColorPanel.Visibility = (ColorPanel.Visibility == Visibility.Visible)
+                            ? Visibility.Collapsed
                             : Visibility.Visible;
                     }
                     else
                     {
-                        // Switching tool: select tool and show panel
                         _currentTool = tool;
                         _isDrawing = false;
                         this.Cursor = System.Windows.Input.Cursors.Pen;
                         ColorPanel.Visibility = Visibility.Visible;
+                        UpdateToolHighlight();
                     }
+                }
+            }
+        }
+
+        private void UpdateToolHighlight()
+        {
+            var normalFg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xD8, 0xD8, 0xD8));
+            var activeFg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x07, 0xC1, 0x60));
+            var activeBg = new SolidColorBrush(System.Windows.Media.Color.FromArgb(0x22, 0x07, 0xC1, 0x60));
+
+            var pairs = new (System.Windows.Controls.Button btn, AnnotationTool tool)[]
+            {
+                (RectBtn, AnnotationTool.Rectangle),
+                (EllipseBtn, AnnotationTool.Ellipse),
+                (ArrowBtn, AnnotationTool.Arrow),
+                (BrushBtn, AnnotationTool.Brush),
+                (MosaicBtn, AnnotationTool.Mosaic),
+                (TextBtn, AnnotationTool.Text),
+            };
+            foreach (var (btn, tool) in pairs)
+            {
+                if (btn == null) continue;
+                bool active = _currentTool == tool;
+                btn.Foreground = active ? activeFg : normalFg;
+                btn.Background = active ? activeBg : System.Windows.Media.Brushes.Transparent;
+            }
+        }
+
+        private void OnThicknessClick(object sender, RoutedEventArgs e)
+        {
+            if (sender is System.Windows.Controls.Button btn &&
+                btn.Tag is string s &&
+                double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double val))
+            {
+                _drawThickness = val;
+                var normalFg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xAA, 0xAA, 0xAA));
+                var activeFg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x07, 0xC1, 0x60));
+                foreach (var b in new[] { SizeSmallBtn, SizeMediumBtn, SizeLargeBtn })
+                {
+                    if (b != null) b.Foreground = (b == btn) ? activeFg : normalFg;
                 }
             }
         }
@@ -504,7 +768,11 @@ namespace RefScrn
 
             try
             {
-                // 1. Position and show loading state
+                // 1. 先截取纯净图像（在显示任何 Loading 提示之前）
+                var crop = GetCroppedCapture(rect, hideSelectionUI: true);
+                if (crop == null) return;
+
+                // 2. 再显示加载提示
                 Canvas.SetLeft(TranslationResultOverlay, rect.X);
                 Canvas.SetTop(TranslationResultOverlay, rect.Y);
                 TranslationResultOverlay.Width = rect.Width;
@@ -515,29 +783,12 @@ namespace RefScrn
                     Text = "正在识别并翻译...", 
                     Foreground = System.Windows.Media.Brushes.White,
                     Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(180, 0, 0, 0)),
-                    Padding = new System.Windows.Thickness(5),
-                    FontSize = 14
+                    Padding = new System.Windows.Thickness(8, 4, 8, 4),
+                    FontSize = 13
                 });
                 TranslationResultOverlay.Visibility = Visibility.Visible;
 
-                // 2. Hide specific UI for clean capture
-                ToolbarArea.Visibility = Visibility.Collapsed;
-                if (MaskPath != null) MaskPath.Visibility = Visibility.Collapsed;
-                this.UpdateLayout();
-
-                // 3. Capture high-res crop
-                var crop = GetCroppedCapture(rect, hideSelectionUI: false);
-                if (crop == null)
-                {
-                    ToolbarArea.Visibility = Visibility.Visible;
-                    if (MaskPath != null) MaskPath.Visibility = Visibility.Visible;
-                    return;
-                }
-
-                // 4. Restore mask immediately
-                if (MaskPath != null) MaskPath.Visibility = Visibility.Visible;
-
-                // 5. Call service
+                // 3. Call service
                 var result = await _translationService.AnalyzeAndTranslateAsync(crop);
                 
                 if (result.Success)
@@ -549,29 +800,33 @@ namespace RefScrn
                     {
                         if (string.IsNullOrEmpty(line.Text)) continue;
 
-                        // Calculate font size based on line height (heuristic for WeChat style)
-                        double fontSize = Math.Max(10, line.BoundingRect.Height * 0.75);
+                        // 物理像素坐标换算为 WPF 逻辑坐标
+                        double lx = line.BoundingRect.X / _scaleX;
+                        double ly = line.BoundingRect.Y / _scaleY;
+                        double lw = line.BoundingRect.Width / _scaleX;
+                        double lh = line.BoundingRect.Height / _scaleY;
+                        double fontSize = Math.Max(10, lh * 0.75);
 
                         var lineBorder = new Border
                         {
                             Background = HexToBrush(line.BackgroundColor),
-                            Width = line.BoundingRect.Width + 4,
-                            Height = line.BoundingRect.Height,
+                            MinWidth = lw + 4,
+                            Height = lh,
                             Child = new TextBlock
                             {
                                 Text = line.Text,
                                 Foreground = HexToBrush(line.TextColor),
                                 FontSize = fontSize,
-                                FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei"),
+                                FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI"),
                                 VerticalAlignment = System.Windows.VerticalAlignment.Center,
                                 HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
                                 TextWrapping = System.Windows.TextWrapping.NoWrap
                             }
                         };
 
-                        Canvas.SetLeft(lineBorder, line.BoundingRect.X);
-                        Canvas.SetTop(lineBorder, line.BoundingRect.Y);
-                    TranslationResultOverlay.Children.Add(lineBorder);
+                        Canvas.SetLeft(lineBorder, lx);
+                        Canvas.SetTop(lineBorder, ly);
+                        TranslationResultOverlay.Children.Add(lineBorder);
                     }
                 }
                 else
@@ -607,6 +862,16 @@ namespace RefScrn
             if (sender is System.Windows.Controls.Button btn && btn.Background is System.Windows.Media.Brush brush)
             {
                 _drawColor = brush;
+                if (btn.Parent is System.Windows.Controls.Panel panel)
+                {
+                    foreach (var child in panel.Children)
+                    {
+                        if (child is System.Windows.Controls.Button b && b.Style == FindResource("ColorButtonStyle"))
+                        {
+                            b.Tag = (b == btn) ? "Selected" : null;
+                        }
+                    }
+                }
             }
         }
 
@@ -632,7 +897,7 @@ namespace RefScrn
             var rect = new System.Windows.Rect(
                 new System.Windows.Point(Math.Min(left, right), Math.Min(top, bottom)),
                 new System.Windows.Point(Math.Max(left, right), Math.Max(top, bottom)));
-            UpdateSelection(rect);
+            UpdateSelection(rect, showToolbar: false);
         }
 
         private BitmapSource GetCroppedCapture(System.Windows.Rect rect, bool hideSelectionUI = true)
@@ -647,7 +912,7 @@ namespace RefScrn
                     // Hide UI helpers based on requested flags
                     if (hideSelectionUI)
                     {
-                        SelectionRect.Visibility = Visibility.Collapsed;
+                        SelectionCanvas.Visibility = Visibility.Collapsed;
                         SizeLabel.Visibility = Visibility.Collapsed;
                     }
                     
@@ -659,8 +924,8 @@ namespace RefScrn
                     this.UpdateLayout();
 
                     // Render at high resolution (scaled up by DPI)
-                    int pixelWidth = (int)Math.Round(this.ActualWidth * _scaleX);
-                    int pixelHeight = (int)Math.Round(this.ActualHeight * _scaleY);
+                    int pixelWidth = (int)_originalScreenshot.PixelWidth;
+                    int pixelHeight = (int)_originalScreenshot.PixelHeight;
                     
                     var rtb = new RenderTargetBitmap(pixelWidth, pixelHeight, 96 * _scaleX, 96 * _scaleY, PixelFormats.Pbgra32);
                     rtb.Render(this);
@@ -668,7 +933,7 @@ namespace RefScrn
                     // Restore UI helpers
                     if (hideSelectionUI)
                     {
-                        SelectionRect.Visibility = Visibility.Visible;
+                        SelectionCanvas.Visibility = Visibility.Visible;
                         SizeLabel.Visibility = Visibility.Visible;
                     }
                     TranslationResultOverlay.Visibility = oldTranslationVisibility;
@@ -682,7 +947,13 @@ namespace RefScrn
                         (int)Math.Round(rect.Width * _scaleX),
                         (int)Math.Round(rect.Height * _scaleY));
 
-                    return new CroppedBitmap(rtb, pixelRect);
+                    pixelRect.X = Math.Max(0, Math.Min(pixelRect.X, pixelWidth - 1));
+                    pixelRect.Y = Math.Max(0, Math.Min(pixelRect.Y, pixelHeight - 1));
+                    pixelRect.Width = Math.Max(1, Math.Min(pixelRect.Width, pixelWidth - pixelRect.X));
+                    pixelRect.Height = Math.Max(1, Math.Min(pixelRect.Height, pixelHeight - pixelRect.Y));
+
+                    var cropped = new CroppedBitmap(rtb, pixelRect);
+                    return DetachBitmap(cropped);
                 }
                 else
                 {
@@ -699,12 +970,14 @@ namespace RefScrn
                     pixelRect.Width = Math.Max(1, Math.Min(pixelRect.Width, _originalScreenshot.PixelWidth - pixelRect.X));
                     pixelRect.Height = Math.Max(1, Math.Min(pixelRect.Height, _originalScreenshot.PixelHeight - pixelRect.Y));
 
-                    return new CroppedBitmap(_originalScreenshot, pixelRect);
+                    var cropped = new CroppedBitmap(_originalScreenshot, pixelRect);
+                    return DetachBitmap(cropped);
                 }
             }
             catch
             {
                 // Fallback UI restore
+                SelectionCanvas.Visibility = Visibility.Visible;
                 SelectionRect.Visibility = Visibility.Visible;
                 SizeLabel.Visibility = Visibility.Visible;
                 ToolbarArea.Visibility = Visibility.Visible;
@@ -748,26 +1021,55 @@ namespace RefScrn
             }
         }
 
-        private void UpdateSelection(System.Windows.Rect rect)
+        private void UpdateSelection(System.Windows.Rect rect, bool showToolbar = true)
         {
             System.Windows.Controls.Canvas.SetLeft(SelectionRect, rect.X);
             System.Windows.Controls.Canvas.SetTop(SelectionRect, rect.Y);
             SelectionRect.Width = rect.Width;
             SelectionRect.Height = rect.Height;
             SelectionRect.Visibility = Visibility.Visible;
+
+            var handleVis = (rect.Width > 8 && rect.Height > 8) ? Visibility.Visible : Visibility.Collapsed;
+            void PlaceHandle(System.Windows.Shapes.Rectangle h, double cx, double cy)
+            {
+                if (h == null) return;
+                h.Visibility = handleVis;
+                System.Windows.Controls.Canvas.SetLeft(h, cx - 3);
+                System.Windows.Controls.Canvas.SetTop(h, cy - 3);
+            }
+            PlaceHandle(HandleTL, rect.Left, rect.Top);
+            PlaceHandle(HandleT, rect.Left + rect.Width / 2.0, rect.Top);
+            PlaceHandle(HandleTR, rect.Right, rect.Top);
+            PlaceHandle(HandleR, rect.Right, rect.Top + rect.Height / 2.0);
+            PlaceHandle(HandleBR, rect.Right, rect.Bottom);
+            PlaceHandle(HandleB, rect.Left + rect.Width / 2.0, rect.Bottom);
+            PlaceHandle(HandleBL, rect.Left, rect.Bottom);
+            PlaceHandle(HandleL, rect.Left, rect.Top + rect.Height / 2.0);
             
             // Update the existing geometry's Rect, which updates the MaskPath binding
             _selectionGeometry.Rect = rect;
 
             // Update AnnotationCanvas clip to match selection
-            // We create a new geometry for the clip to avoid sharing the same instance if that causes issues
             AnnotationCanvas.Clip = new RectangleGeometry(rect);
 
-            SizeText.Text = $"{(int)rect.Width} x {(int)rect.Height}";
+            int physW = Math.Max(1, (int)Math.Round(rect.Width * _scaleX));
+            int physH = Math.Max(1, (int)Math.Round(rect.Height * _scaleY));
+            SizeText.Text = $"{physW} x {physH}";
             SizeLabel.Visibility = Visibility.Visible;
-            System.Windows.Controls.Canvas.SetLeft(SizeLabel, rect.X);
-            System.Windows.Controls.Canvas.SetTop(SizeLabel, rect.Y - 25);
-            UpdateToolbarPosition(rect);
+            double labelLeft = Math.Max(4, rect.X);
+            double labelTop = (rect.Y >= 28) ? (rect.Y - 26) : (rect.Y + 6);
+            System.Windows.Controls.Canvas.SetLeft(SizeLabel, labelLeft);
+            System.Windows.Controls.Canvas.SetTop(SizeLabel, labelTop);
+
+            if (showToolbar)
+            {
+                UpdateToolbarPosition(rect);
+            }
+            else
+            {
+                ToolbarArea.Visibility = Visibility.Collapsed;
+                ColorPanel.Visibility = Visibility.Collapsed;
+            }
         }
 
         private void UpdateToolbarPosition(System.Windows.Rect rect)
@@ -780,8 +1082,8 @@ namespace RefScrn
                 double height = ToolbarArea.DesiredSize.Height;
                 double left = rect.Right - width;
                 if (left < 0) left = 0;
-                double top = rect.Bottom + 5;
-                if (top + height > this.ActualHeight) top = rect.Top - height - 5;
+                double top = rect.Bottom + 8;
+                if (top + height > this.ActualHeight) top = rect.Top - height - 8;
                 
                 // Ensure toolbar doesn't go off-screen
                 if (left < 0) left = 5;
@@ -822,6 +1124,7 @@ namespace RefScrn
                         if (!string.IsNullOrEmpty(newPath))
                         {
                             _settings.DefaultSavePath = newPath;
+                            _settingsService?.Save();
                         }
                     }
                     // 3. Save to file
@@ -845,6 +1148,19 @@ namespace RefScrn
             }
         }
 
+        private void OnPinClick(object sender, RoutedEventArgs e)
+        {
+            var rect = _selectionGeometry.Rect;
+            if (rect.Width <= 0 || rect.Height <= 0) return;
+
+            var crop = GetCroppedCapture(rect, hideSelectionUI: true);
+            if (crop == null) return;
+
+            var pinWin = new PinWindow(crop, this.Left + rect.X, this.Top + rect.Y, rect.Width, rect.Height, _settingsService);
+            pinWin.Show();
+            this.Close();
+        }
+
         private void OnCancelClick(object sender, RoutedEventArgs e) { this.Close(); }
         private void OnConfirmClick(object sender, RoutedEventArgs e) { SaveToClipboard(); this.Close(); }
 
@@ -859,7 +1175,11 @@ namespace RefScrn
 
             try
             {
-                // 1. Position and show loading state
+                // 1. 先截取纯净选区（在显示任何 Loading 提示之前，修复 OCR 识别到“正在识别文字...”的 Bug）
+                var crop = GetCroppedCapture(rect, hideSelectionUI: true);
+                if (crop == null) return;
+
+                // 2. 再显示加载提示
                 Canvas.SetLeft(TranslationResultOverlay, rect.X);
                 Canvas.SetTop(TranslationResultOverlay, rect.Y);
                 TranslationResultOverlay.Width = rect.Width;
@@ -870,41 +1190,19 @@ namespace RefScrn
                     Text = "正在识别文字...", 
                     Foreground = System.Windows.Media.Brushes.White,
                     Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(180, 0, 0, 0)),
-                    Padding = new System.Windows.Thickness(5),
-                    FontSize = 14
+                    Padding = new System.Windows.Thickness(8, 4, 8, 4),
+                    FontSize = 13
                 });
                 TranslationResultOverlay.Visibility = Visibility.Visible;
 
-                // 2. Hide specific UI for clean capture
-                ToolbarArea.Visibility = Visibility.Collapsed;
-                if (MaskPath != null) MaskPath.Visibility = Visibility.Collapsed;
-                this.UpdateLayout();
-
-                // 3. Capture high-res crop
-                var crop = GetCroppedCapture(rect, hideSelectionUI: false);
-                if (crop == null)
-                {
-                    ToolbarArea.Visibility = Visibility.Visible;
-                    if (MaskPath != null) MaskPath.Visibility = Visibility.Visible;
-                    return;
-                }
-
-                // 4. Restore mask immediately
-                if (MaskPath != null) MaskPath.Visibility = Visibility.Visible;
-
-                // 5. Call service
+                // 3. Call service
                 var result = await _ocrService.RecognizeTextAsync(crop);
                 
                 if (result.Success)
                 {
-                    // Construct full text
                     var fullText = string.Join(Environment.NewLine, result.Lines.Select(l => l.Text));
-                    
-                    // Open Result Window
-                    var resultWin = new TextRecognitionWindow(crop, fullText);
+                    var resultWin = new TextRecognitionWindow(crop, fullText, _settingsService);
                     resultWin.Show();
-                    
-                    // Close this overlay window as the action is complete
                     this.Close();
                 }
                 else
@@ -991,11 +1289,48 @@ namespace RefScrn
                     }
                 }
             }
-            catch (Exception ex)
+            catch
             {
                 // Fallback to system DPI or 1.0 if fails
-                // Console.WriteLine($"DPI check failed: {ex.Message}");
             }
+        }
+
+        private static BitmapSource DetachBitmap(BitmapSource source)
+        {
+            if (source == null || source.PixelWidth <= 0 || source.PixelHeight <= 0)
+                return null;
+
+            int bytesPerPixel = (source.Format.BitsPerPixel + 7) / 8;
+            int stride = source.PixelWidth * bytesPerPixel;
+            byte[] pixels = new byte[stride * source.PixelHeight];
+            source.CopyPixels(pixels, stride, 0);
+
+            var detached = BitmapSource.Create(
+                source.PixelWidth,
+                source.PixelHeight,
+                source.DpiX,
+                source.DpiY,
+                source.Format,
+                source.Palette,
+                pixels,
+                stride);
+            detached.Freeze();
+            return detached;
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            base.OnClosed(e);
+            this.Loaded -= OnOverlayLoaded;
+            BackgroundImage.Source = null;
+            MaskPath.Data = null;
+            AnnotationCanvas.Children.Clear();
+            TranslationResultOverlay.Children.Clear();
+            _originalScreenshot = null;
+            _mosaicBitmap = null;
+            _translationService = null;
+            _ocrService = null;
+            MemoryTrimmer.ScheduleTrim(600);
         }
 
         private System.Windows.Media.Brush HexToBrush(string hex)

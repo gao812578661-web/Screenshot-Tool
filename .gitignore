@@ -1,12 +1,10 @@
 bin/
 obj/
+build/
+dist/
+Publish/
+publish_output/
 .vs/
 *.user
-*.suo
-*.pdb
-*.cache
-Publish/
-TestResults/
-publish_output/
-*.zip
 *.bak
+settings.json

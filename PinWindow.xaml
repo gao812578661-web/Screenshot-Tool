@@ -1,0 +1,38 @@
+<Window x:Class="RefScrn.PinWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RefScrn Pin"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        SizeToContent="Manual">
+    <Grid Margin="10">
+        <Border x:Name="FrameBorder"
+                BorderBrush="#007AFF"
+                BorderThickness="1"
+                CornerRadius="6"
+                Background="#01000000"
+                ClipToBounds="False">
+            <Border.Effect>
+                <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="2" Opacity="0.38"/>
+            </Border.Effect>
+            <Grid>
+                <Image x:Name="PinImage" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <Border x:Name="HudBadge"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        Margin="0,0,0,10"
+                        Padding="10,4"
+                        CornerRadius="12"
+                        Background="#CC1D1D1F"
+                        Visibility="Collapsed"
+                        IsHitTestVisible="False">
+                    <TextBlock x:Name="HudText" Foreground="#FFFFFF" FontSize="11.5" FontWeight="Medium"/>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
